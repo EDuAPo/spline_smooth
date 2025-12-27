@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+verification_output/
+smoothed_annotations.json
+example_annotations.json
+example_smoothed.json
+example_visualizations/
+.vscode/
+*.html
