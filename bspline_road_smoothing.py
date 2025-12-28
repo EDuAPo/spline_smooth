@@ -24,8 +24,8 @@ class PolylineSmoother:
     """折线段B样条平滑处理器"""
     
     def __init__(self, 
-                 min_points_per_meter: float = 5.0,  # 增加采样密度 (每0.2m一个点)
-                 max_points_per_meter: float = 10.0, # 最大密度 (每0.1m一个点)
+                 min_points_per_meter: float = 2.0,  # 采样密度 (每0.5m一个点)
+                 max_points_per_meter: float = 10.0, # 最大密度 (每0.1m一个点)，增加以提供更强约束
                  smoothing_factor: float = 0.05,      # 适中的平滑因子
                  min_control_points: int = 4):
         """
@@ -149,7 +149,7 @@ class PolylineSmoother:
         # 基础参数
         params = {
             's': None,  # 平滑参数，None表示使用B样条插值
-            'k': 3,     # B样条阶数（通常3次）
+            'k': 2,     # B样条阶数（2次以增加约束）
             'n_samples': None  # 采样点数
         }
         
@@ -158,7 +158,7 @@ class PolylineSmoother:
         base_density = self.min_points_per_meter
         
         # 曲率影响：高曲率需要更多采样点
-        curvature_factor = 1.0 + curvature * 2.0  # 曲率越大，因子越大
+        curvature_factor = 1.0 + curvature * 3.0  # 增加因子以提供更强约束
         
         # 计算目标采样点数
         target_points = int(length * base_density * curvature_factor)
@@ -203,12 +203,8 @@ class PolylineSmoother:
         # 3. 确定B样条阶数
         if num_points < 4:
             params['k'] = min(2, num_points - 1)  # 降阶
-        elif length > 20.0 and curvature < 0.2:
-            params['k'] = 3  # 长直线段用3次
-        elif curvature > 0.8:
-            params['k'] = 3  # 高曲率用3次保持平滑
         else:
-            params['k'] = 3
+            params['k'] = 2  # 使用2次B样条以增加约束，减少过度平滑
         
         return params
     
@@ -291,31 +287,40 @@ class PolylineSmoother:
             cos_angle = np.dot(u1, u2)
             cos_angle = np.clip(cos_angle, -1.0, 1.0)
             
-            # 阈值：cos_angle < 0.9 (约25度) 进行处理
-            if cos_angle < 0.9:
+            # 阈值：cos_angle < cos(120°) ≈ -0.5 (约120度) 进行处理
+            if cos_angle < -0.5:
+                # 计算角度
+                angle = np.arccos(cos_angle)
+                
                 # 确定切线长度
+                base_cut_dist = min(l1 * 0.25, l2 * 0.25, 2.0)
+                
                 if is_convex:
-                    cut_dist = min(l1 * 0.25, l2 * 0.25, 2.0)
+                    # 凸角：降低平滑因子，保留尖角轮廓（减少切线长度）
+                    cut_dist = base_cut_dist * 0.3  # 进一步减少以更精准内切
+                    num_steps = max(15, int(angle * 30))  # 进一步增加采样点避免切角
                 else:
-                    # 凹角：内切 (使用标准切距)
-                    cut_dist = min(l1 * 0.3, l2 * 0.3, 3.0)
+                    # 凹角：提高平滑因子，更顺滑切过（增加切线长度）
+                    cut_dist = base_cut_dist * 1.5
+                    num_steps = max(20, int(angle * 50))  # 进一步增加采样点更平滑
                 
                 p_start = p_curr - u1 * cut_dist
                 p_end = p_curr + u2 * cut_dist
                 
-                p_mid_segment = (p_start + p_end) / 2.0
-                v_offset = p_curr - p_mid_segment
-                
                 if is_convex:
-                    # 凸角：外包 (控制点向外推，使曲线经过或包住原角点)
-                    # p_control = 2*p_curr - p_mid_segment (经过原点)
-                    p_control = p_curr + v_offset * 1.0
-                else:
-                    # 凹角：内切 (必须使用角点作为控制点以保证切点处的切线连续性 G1)
+                    # 左转（路面凸角）：内切圆角处理
+                    # 使用角点作为控制点，生成的贝塞尔曲线在三角形内部（即多边形内部）
+                    # 效果：切掉一点路面，使转弯圆滑
                     p_control = p_curr
+                else:
+                    # 右转（障碍物凸角）：外包络处理
+                    # 必须绕过角点，不能切进去（否则会撞到障碍物）
+                    # 计算外推控制点，使贝塞尔曲线经过原角点 p_curr
+                    # 效果：曲线向路面内侧鼓出，包住障碍物角点
+                    p_mid = (p_start + p_end) / 2.0
+                    p_control = 2 * p_curr - p_mid
 
-                angle = np.arccos(cos_angle)
-                num_steps = max(5, int(angle * 15))
+                # 生成贝塞尔曲线点
                 for k in range(num_steps + 1):
                     t = k / num_steps
                     p_bezier = (1-t)**2 * p_start + 2*t*(1-t) * p_control + t**2 * p_end
@@ -324,6 +329,13 @@ class PolylineSmoother:
                         'y': float(p_bezier[1]),
                         'z': points[i].get('z', 0)
                     })
+                    # 确保角点被包含：在中间插入原始角点
+                    if k == num_steps // 2:
+                        new_points.append({
+                            'x': points[i]['x'],
+                            'y': points[i]['y'],
+                            'z': points[i].get('z', 0)
+                        })
             else:
                 new_points.append(points[i])
                 
@@ -333,7 +345,7 @@ class PolylineSmoother:
     def _densify_points(self, points: List[Dict], interval: float = 0.5) -> List[Dict]:
         """
         对折线段进行线性插值加密，确保每隔interval米有一个点
-        这有助于B样条更好地贴合原始形状，特别是在转角处
+        在折角附近（夹角<120度）加密采样，interval减半
         """
         if len(points) < 2:
             return points
@@ -346,9 +358,28 @@ class PolylineSmoother:
             
             dist = np.linalg.norm(p2 - p1)
             
-            if dist > interval:
+            # 检查是否为折角（需要前后点）
+            is_corner = False
+            if i > 0 and i < len(points) - 1:
+                p_prev = np.array([points[i-1]['x'], points[i-1]['y']])
+                p_curr = p1
+                p_next = p2
+                v1 = p_curr - p_prev
+                v2 = p_next - p_curr
+                l1 = np.linalg.norm(v1)
+                l2 = np.linalg.norm(v2)
+                if l1 > 0 and l2 > 0:
+                    cos_angle = np.dot(v1, v2) / (l1 * l2)
+                    cos_angle = np.clip(cos_angle, -1.0, 1.0)
+                    if cos_angle < -0.5:  # 约120度
+                        is_corner = True
+            
+            # 根据是否折角调整interval
+            local_interval = interval * 0.5 if is_corner else interval
+            
+            if dist > local_interval:
                 # 需要插入点
-                num_segments = int(np.ceil(dist / interval))
+                num_segments = int(np.ceil(dist / local_interval))
                 for j in range(1, num_segments):
                     t = j / num_segments
                     p_new = p1 + t * (p2 - p1)
@@ -364,7 +395,8 @@ class PolylineSmoother:
 
     def apply_b_spline_smoothing(self, 
                                 points: List[Dict], 
-                                params: Dict) -> List[Dict]:
+                                params: Dict,
+                                boundary_points: Optional[List[Dict]] = None) -> List[Dict]:
         """应用B样条平滑"""
         
         if len(points) < 2:
@@ -455,13 +487,28 @@ class PolylineSmoother:
                     'z': 0.0  # z坐标设为0，或可插值
                 })
             
+            # 边界约束检查：防止平滑曲线越过out_of_range边界
+            if boundary_points:
+                # 构建闭合多边形（假设out_of_range形成边界环）
+                boundary_polygon = [(p['x'], p['y']) for p in boundary_points]
+                if boundary_polygon and boundary_polygon[0] != boundary_polygon[-1]:
+                    boundary_polygon.append(boundary_polygon[0])
+                
+                for point in smoothed_points:
+                    point_tuple = (point['x'], point['y'])
+                    if not self._point_in_polygon(point_tuple, boundary_polygon):
+                        # 点在多边形外，投影到边界上
+                        projected = self._project_to_polygon(point_tuple, boundary_polygon)
+                        point['x'] = projected[0]
+                        point['y'] = projected[1]
+            
             return smoothed_points
                 
         except Exception as e:
             print(f"B样条平滑失败: {e}")
             return points  # 失败时返回原始点
     
-    def smooth_polyline(self, polyline: List[Dict]) -> List[Dict]:
+    def smooth_polyline(self, polyline: List[Dict], boundary_points: Optional[List[Dict]] = None) -> List[Dict]:
         """平滑单个折线段"""
         
         if len(polyline) < 3:
@@ -499,7 +546,7 @@ class PolylineSmoother:
         )
         
         # 应用B样条平滑
-        smoothed_points = self.apply_b_spline_smoothing(polyline, params)
+        smoothed_points = self.apply_b_spline_smoothing(polyline, params, boundary_points)
         
         return smoothed_points
 
@@ -923,6 +970,7 @@ def main():
 
 def interactive_example():
     """交互式使用示例"""
+    import os
     print("车道线折线段平滑处理 - 交互式示例")
     print("=" * 50)
     
@@ -1054,7 +1102,10 @@ if __name__ == "__main__":
     import sys
     
     if len(sys.argv) > 1:
-        main()
+        if sys.argv[1] == '--example':
+            interactive_example()
+        else:
+            main()
     else:
         # 如果没有命令行参数，显示帮助信息或运行示例
         print("车道线折线段B样条平滑处理器（带可视化）")
